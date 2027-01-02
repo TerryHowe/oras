@@ -80,11 +80,13 @@ var loadContainersConfigs = sync.OnceValues(func() (*remoteconfig.Configs, error
 // containersCredentialStore returns the credentials from Docker config.json
 // and containers auth.json to fall back on after the oras credential store,
 // or nil when --registry-config selects the credential files.
+// The platform-default native store is not detected, so that the OS keychain is
+// read only when a config file selects it, as in the oras credential store.
 func (remo *Remote) containersCredentialStore(configs *remoteconfig.Configs) credentials.Store {
 	if len(remo.Configs) != 0 {
 		return nil
 	}
-	store, err := configs.CredentialStore(credentials.StoreOptions{})
+	store, err := configs.CredentialStore(credentials.StoreOptions{IgnoreDefaultNativeStore: true})
 	if err != nil {
 		// No credential file was found.
 		return nil

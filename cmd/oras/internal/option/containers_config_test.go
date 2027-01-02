@@ -30,6 +30,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -378,6 +379,76 @@ referrers-api = "unsupported"
 	}
 	if !cred.IsEmpty() {
 		t.Errorf("CredentialFunc() = %+v, want no credential with --registry-config", cred)
+	}
+}
+
+// The OS keychain must be read only when a config file selects it. A config
+// file without credentials must not enable the platform-default native store.
+func TestRemote_containersCredentialStore_nativeStore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake credential helpers are shell scripts")
+	}
+	const host = "registry.example:5000"
+	binDir := t.TempDir()
+	helper := "#!/bin/sh\nread -r _\nprintf '{\"Username\":\"helperuser\",\"Secret\":\"helperpass\"}'\n"
+	// The default helper is osxkeychain on macOS, and pass or secretservice on
+	// Linux.
+	for _, name := range []string{"osxkeychain", "pass", "secretservice"} {
+		if err := os.WriteFile(filepath.Join(binDir, "docker-credential-"+name), []byte(helper), 0o700); err != nil { //nolint:gosec // G306: the fake helper must be executable
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir)
+
+	helperCred := credentials.Credential{Username: "helperuser", Password: "helperpass"}
+	tests := []struct {
+		name         string
+		dockerConfig string
+		authJSON     string
+		want         credentials.Credential
+	}{
+		{"docker config without credentials", `{"auths":{}}`, "", credentials.EmptyCredential},
+		{"auth.json without credentials", "", `{"auths":{}}`, credentials.EmptyCredential},
+		{"docker config selects a native store", `{"credsStore":"osxkeychain"}`, "", helperCred},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			missing := filepath.Join(dir, "missing")
+			write := func(name, content string) string {
+				t.Helper()
+				if content == "" {
+					return missing
+				}
+				path := filepath.Join(dir, name)
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			configs, err := remoteconfig.LoadConfigsWithOptions(remoteconfig.LoadConfigsOptions{
+				DockerConfigPath:     write("config.json", tt.dockerConfig),
+				ContainersAuthPath:   write("auth.json", tt.authJSON),
+				RegistriesConfigPath: missing,
+				PolicyConfigPath:     missing,
+				RegistriesDPath:      missing,
+				CertsDirPaths:        []string{missing},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := (&Remote{}).containersCredentialStore(configs)
+			if store == nil {
+				t.Fatal("containersCredentialStore() = nil, want a store")
+			}
+			got, err := store.Get(context.Background(), host)
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("Get() = %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }
 
